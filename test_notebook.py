@@ -1,8 +1,10 @@
 """Run the actual notebook offline with a disposable pair of competition CSVs."""
 
+import importlib
 import io
 import json
 import os
+import runpy
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -19,10 +21,11 @@ NOTEBOOK = Path(__file__).with_name("Google_Cloud_Taxi_Machine_Learning_Anis_AYA
 class TaxiNotebookTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Load the native libraries before applying the thread limit.
+        importlib.import_module("sklearn.ensemble")
         notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
         cls.cells = [
-            compile("".join(cell["source"]), f"{NOTEBOOK.name}#{i}", "exec")
-            for i, cell in enumerate(notebook["cells"]) if cell["cell_type"] == "code"
+            "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"
         ]
 
     def setUp(self):
@@ -50,16 +53,15 @@ class TaxiNotebookTest(unittest.TestCase):
             "2025-03-09 06:59:00 UTC", "2025-03-09T07:01:00Z",
             "2025-11-02T05:30:00+00:00", "2025-11-02T06:30:00+00:00",
         ]
-        self.env = {}
 
     def execute(self, count=None):
         self.train.to_csv("input/train.csv", index=False)
         self.test.to_csv("input/test.csv", index=False)
-        # Import scikit-learn before applying the native thread limit.
-        exec(self.cells[0], self.env)
-        with threadpool_limits(limits=1), redirect_stdout(io.StringIO()):
-            for cell in self.cells[1:count]:
-                exec(cell, self.env)
+        # Run the notebook's Python cells in a fresh namespace on every retry.
+        with tempfile.TemporaryDirectory() as work, threadpool_limits(limits=1), redirect_stdout(io.StringIO()):
+            script = Path(work) / "taxi_notebook.py"
+            script.write_text("\n\n".join(self.cells[:count]), encoding="utf-8")
+            self.env = runpy.run_path(str(script))
 
     def test_end_to_end_preserves_keys_and_isolates_duplicate_features(self):
         self.train.loc[0, "pickup_longitude"] = "missing"
@@ -95,6 +97,51 @@ class TaxiNotebookTest(unittest.TestCase):
         for column in ("grid_km", "distance_km"):
             np.testing.assert_allclose(values[column], 111.195, atol=0.001)
         self.assertTrue(values["hour"].isna().all())
+
+    def test_numeric_equality_and_row_order_define_a_reproducible_holdout(self):
+        trips = self.train.iloc[:120].copy()
+        trips["pickup_longitude"] = 0.0
+        trips["dropoff_longitude"] = np.arange(len(trips)) * 0.0007
+        trips.loc[5, "passenger_count"] = None
+        self.train = pd.concat([trips, trips.assign(pickup_longitude=-0.0)], ignore_index=True)
+        held_out = []
+        for _ in range(2):
+            self.execute(5)
+            self.assertEqual(self.env["groups"].nunique(), len(trips))
+            train = set(self.env["X_train"]["dropoff_longitude"])
+            valid = set(self.env["X_valid"]["dropoff_longitude"])
+            self.assertTrue(train.isdisjoint(valid))
+            self.assertEqual(len(valid), 24)
+            held_out.append(valid)
+            self.train = self.train.sample(frac=1, random_state=15)
+        self.assertEqual(held_out[0], held_out[1])
+
+    def test_numeric_calendar_strings_are_not_unix_nanoseconds(self):
+        self.test["pickup_datetime"] = ["20250220", "20250301", "0", "1"]
+        self.execute(4)
+        local = self.env["features"](self.env["test_df"])
+        self.assertEqual(local.year.iloc[:2].tolist(), [2025, 2025])
+        self.assertTrue(local.year.iloc[2:].isna().all())
+
+    def test_csv_shape_is_checked_even_when_reading_selected_columns(self):
+        self.execute(2)
+        read = self.env["read_trips"]
+        path = Path("input/test.csv")
+        original = path.read_text(encoding="utf-8")
+        path.write_text("key," + original, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unique columns"):
+            read(path, training=False)
+        for record in ("short", "extra," + original.splitlines()[1]):
+            path.write_text(original + record + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "field count"):
+                read(path, training=False)
+
+        # A partial training run does not attempt to validate the unread tail.
+        train = Path("input/train.csv")
+        with train.open("a", encoding="utf-8") as stream:
+            stream.write("short\n")
+        with patch.dict(read.__globals__, TRAIN_ROWS=2):
+            self.assertEqual(len(read(train, training=True)), 2)
 
     def test_invalid_key_or_single_trip_group_does_not_replace_submission(self):
         output = Path("submission.csv")
