@@ -1,18 +1,41 @@
 # New York City taxi fares
 
 Place the competition files under `input/train.csv` and `input/test.csv`.
-Launch the notebook from this directory after installing Python 3, Jupyter,
-NumPy, pandas, scikit-learn and tzdata.
+Launch the standalone notebook from this directory. Use Python 3.10+ and
+pandas 2.0 or later for mixed timestamp support.
 
 ```sh
-python -m pip install jupyter numpy pandas scikit-learn tzdata
+python -m pip install jupyter numpy "pandas>=2" scikit-learn tzdata
 jupyter notebook
 ```
 
-Run the cells in order. The first 100,000 rows are used by default. Change
-`TRAIN_ROWS` to adjust the sample. The notebook reports a held-out RMSE,
-refits on all retained rows and writes `submission.csv` in test-key order.
+Run all seven cells in order. The first 100,000 rows are used by default.
+Adjust `TRAIN_ROWS` to change the sample size. The loader selects only model
+inputs and the target or competition key. Invalid fares and out-of-range
+training coordinates are counted and excluded. Test rows with unavailable
+features stay in their original positions.
 
-The distance feature measures the great-circle distance between coordinates.
-It does not estimate road travel time. Pickup hours are converted from UTC to
-New York time. All feature generation runs offline.
+## Validation and submission
+
+The notebook compares validation RMSE in USD to a training-mean baseline.
+The split holds out 20% of distinct feature combinations, so identical
+predictors stay in the same partition. This is a random holdout. Forecasting
+future fares would require a chronological evaluation.
+
+After refitting on all retained rows, the notebook writes `submission.csv`
+in the original test-key order. Keys such as `00017` and `NA` stay literal.
+Missing or duplicate keys stop the run before publication. The output is
+replaced only after all predictions are valid and the CSV is written.
+
+`distance_km` measures great-circle distance. `grid_km` adds approximate
+north–south and east–west distances as a local street-grid proxy. Neither
+feature estimates actual routes. Pickup times are converted from UTC to
+New York time, including daylight saving transitions. Feature generation
+and training require no network access.
+
+## Offline checks
+
+Run `python -m unittest -v` from this directory. The tests execute the notebook
+on synthetic trips in temporary directories, without competition files or a
+Jupyter server. They cover mixed dates, duplicate groups, malformed values,
+distances, literal keys and recovery after a failed export.
